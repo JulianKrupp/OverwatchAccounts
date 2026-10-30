@@ -29,6 +29,7 @@ import argparse, getpass, re, subprocess, sys, time
 from typing import Callable
 
 from bnet_auto import SERVICE, LAUNCHER_CANDIDATES, load_config, save_config
+from bnet_shell import process_ids
 
 # Namen der Elemente (Regex, Gross/Klein egal). Deutsch + Englisch als Rueckfall.
 NAMES = {
@@ -43,6 +44,7 @@ LOGIN_ATTEMPTS = 3
 CLICKABLE = ("Button", "Hyperlink", "MenuItem", "Text", "ListItem")
 GAME_PROCESSES = ["Overwatch.exe"]
 WAIT_LAUNCH, WAIT_STATE, POLL = 60.0, 25.0, 0.2
+WAIT_MANUAL = 300.0  # Zeit fuer die eigene Passworteingabe
 
 Log = Callable[[str], None]
 
@@ -52,30 +54,12 @@ class BnetError(RuntimeError):
 
 
 # --- Prozesse ---------------------------------------------------------------
-def _pids(image: str) -> set[int]:
-    raw = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {image}", "/FO", "CSV", "/NH"],
-                         capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW).stdout
-    pids = set()
-    for line in (raw or b"").decode("utf-8", "replace").splitlines():
-        parts = [p.strip('"') for p in line.split('","')]
-        if len(parts) >= 2 and parts[1].isdigit():
-            pids.add(int(parts[1]))
-    return pids
-
-
-_PID_CACHE: tuple[float, set[int]] = (0.0, set())
-
-
 def bnet_pids() -> set[int]:
-    """Battle.net-PIDs, 1 s gepuffert (tasklist kostet ~150 ms)."""
-    global _PID_CACHE
-    if time.time() - _PID_CACHE[0] > 1.0:
-        _PID_CACHE = (time.time(), _pids("Battle.net.exe"))
-    return _PID_CACHE[1]
+    return process_ids("Battle.net.exe")
 
 
 def game_running() -> str | None:
-    return next((g for g in GAME_PROCESSES if _pids(g)), None)
+    return next((g for g in GAME_PROCESSES if process_ids(g)), None)
 
 
 # --- UIA-Helfer -------------------------------------------------------------
@@ -242,20 +226,62 @@ def click(hit) -> None:
     raise BnetError(f"Konnte '{el.element_info.name}' nicht anklicken.")
 
 
+def _clipboard_text() -> str | None:
+    import win32clipboard as cb
+    try:
+        cb.OpenClipboard()
+        try:
+            return cb.GetClipboardData(cb.CF_UNICODETEXT)
+        finally:
+            cb.CloseClipboard()
+    except Exception:  # noqa (leer oder kein Text)
+        return None
+
+
+def _clipboard_set(text: str, private: bool = True) -> None:
+    """Text in die Zwischenablage. `private` markiert ihn so, dass Windows ihn
+    nicht in den Verlauf (Win+V) uebernimmt und nicht in die Cloud synchronisiert
+    - dieselben Formate setzen Passwortmanager."""
+    import struct
+    import win32clipboard as cb
+    for _ in range(10):  # Zwischenablage kann kurz von anderen Programmen belegt sein
+        try:
+            cb.OpenClipboard()
+            break
+        except Exception:  # noqa
+            time.sleep(0.05)
+    else:
+        raise BnetError("Zwischenablage ist belegt.")
+    try:
+        cb.EmptyClipboard()
+        cb.SetClipboardData(cb.CF_UNICODETEXT, text)
+        if private:
+            off = struct.pack("<I", 0)
+            cb.SetClipboardData(cb.RegisterClipboardFormat("ExcludeClipboardContentFromMonitorProcessing"), b"\0")
+            cb.SetClipboardData(cb.RegisterClipboardFormat("CanIncludeInClipboardHistory"), off)
+            cb.SetClipboardData(cb.RegisterClipboardFormat("CanUploadToCloudClipboard"), off)
+    finally:
+        cb.CloseClipboard()
+
+
 def type_into(w, el, text: str) -> None:
-    """Text per Zwischenablage einfuegen (layoutunabhaengig, auch Sonderzeichen)."""
-    import pyperclip
+    """Text per Zwischenablage einfuegen (layoutunabhaengig, auch Sonderzeichen).
+    Der Text wird vom Zwischenablage-Verlauf ausgeschlossen, danach wird der
+    vorherige Inhalt wiederhergestellt."""
     from pywinauto.keyboard import send_keys
+    previous = _clipboard_text()
     w.set_focus()
     try:
         el.set_focus()
     except Exception:  # noqa
         el.click_input()
-    pyperclip.copy(text)
-    time.sleep(0.15)
-    send_keys("^a^v", pause=0.05)
-    time.sleep(0.2)
-    pyperclip.copy("")
+    try:
+        _clipboard_set(text)
+        time.sleep(0.15)
+        send_keys("^a^v", pause=0.05)
+        time.sleep(0.2)
+    finally:
+        _clipboard_set(previous or "", private=not previous)
 
 
 # --- Zustand ----------------------------------------------------------------
@@ -341,7 +367,9 @@ def _wait_or_expire(cond: Callable, timeout: float):
     return None
 
 
-def login(email: str, password: str, log: Log) -> None:
+def login(email: str, password: str | None, log: Log) -> None:
+    """Ohne `password` wird nur bis zum Passwortfeld automatisiert; danach
+    gibt der Nutzer das Passwort selbst ein."""
     for attempt in range(1, LOGIN_ATTEMPTS + 1):
         try:
             _login_once(email, password, log)
@@ -352,7 +380,7 @@ def login(email: str, password: str, log: Log) -> None:
             log(f"'Sitzung abgelaufen' - neuer Versuch ({attempt + 1}/{LOGIN_ATTEMPTS}) ...")
 
 
-def _login_once(email: str, password: str, log: Log) -> None:
+def _login_once(email: str, password: str | None, log: Log) -> None:
     # Gespeicherter Account vorausgewaehlt ('Willkommen zurueck')? -> erst wechseln.
     end = time.time() + WAIT_STATE
     while not edits() and time.time() < end:
@@ -383,6 +411,9 @@ def _login_once(email: str, password: str, log: Log) -> None:
         pw_field = _wait_or_expire(lambda: next((e for e in edits() if e[2]), None), WAIT_STATE)
     if not pw_field:
         raise BnetError("Passwort-Feld nicht gefunden.")
+    if password is None:
+        _await_manual_password(*pw_field[:2], log)
+        return
     log("Passwort eingeben ...")
     type_into(pw_field[0], pw_field[1], password)
 
@@ -396,13 +427,33 @@ def _login_once(email: str, password: str, log: Log) -> None:
     log(f"Eingeloggt als {current_account()}.")
 
 
+def _await_manual_password(w, el, log: Log) -> None:
+    """Passwortfeld fokussieren und warten, bis der Nutzer selbst einloggt."""
+    try:
+        w.set_focus()
+        el.set_focus()
+    except Exception:  # noqa
+        pass
+    log("Bitte jetzt das Passwort in Battle.net eingeben und einloggen ...")
+    end = time.time() + WAIT_MANUAL
+    while time.time() < end:
+        if state() == "home":
+            log(f"Eingeloggt als {current_account()}.")
+            return
+        time.sleep(1.0)
+    raise BnetError("Login wurde nicht abgeschlossen (Zeit abgelaufen).")
+
+
+def has_password(email: str) -> bool:
+    import keyring
+    return keyring.get_password(SERVICE, email.strip().lower()) is not None
+
+
 def switch(email: str, log: Log = print, force: bool = False) -> str | None:
     """Wechselt zu `email`; liefert den BattleTag des neuen Accounts."""
     import keyring
     email = email.strip().lower()
-    password = keyring.get_password(SERVICE, email)
-    if not password:
-        raise BnetError(f"Kein Passwort fuer {email} gespeichert.")
+    password = keyring.get_password(SERVICE, email)  # None = Passwort selbst eingeben
     game = game_running()
     if game and not force:
         raise BnetError(f"{game} laeuft noch - erst das Spiel beenden.")
@@ -413,10 +464,18 @@ def switch(email: str, log: Log = print, force: bool = False) -> str | None:
 
 
 # --- Accountverwaltung ------------------------------------------------------
-def save_account(email: str, password: str) -> None:
+def save_account(email: str, password: str | None) -> None:
+    """Account speichern. `password=None`: Passwort nicht sichern (ein bereits
+    gespeichertes wird geloescht) - beim Wechsel gibt man es dann selbst ein."""
     import keyring
     email = email.strip().lower()
-    keyring.set_password(SERVICE, email, password)
+    if password:
+        keyring.set_password(SERVICE, email, password)
+    else:
+        try:
+            keyring.delete_password(SERVICE, email)
+        except Exception:  # noqa (war nicht gespeichert)
+            pass
     cfg = load_config()
     if email not in cfg["accounts"]:
         cfg["accounts"].append(email)
@@ -458,12 +517,9 @@ def main(argv=None) -> int:
             import bnet_gui
             bnet_gui.main()
         elif args.cmd == "add":
-            pw = getpass.getpass(f"Passwort fuer {args.email} (unsichtbar): ")
-            if not pw:
-                print("Abgebrochen.")
-                return 1
-            save_account(args.email, pw)
-            print("Gespeichert.")
+            pw = getpass.getpass(f"Passwort fuer {args.email} (unsichtbar, leer = nicht speichern): ")
+            save_account(args.email, pw or None)
+            print("Gespeichert." if pw else "Gespeichert ohne Passwort - beim Wechsel selbst eingeben.")
         elif args.cmd == "remove":
             delete_account(args.email.strip().lower())
         elif args.cmd == "list":

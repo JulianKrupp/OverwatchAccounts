@@ -1,8 +1,8 @@
 """
-Battle.net Login-Speicherort-Diagnose (v2, inkl. Credential-Manager-WERTE).
+Battle.net Login-Speicherort-Diagnose (v2, inkl. Credential-Manager-Aenderungen).
 
 Findet heraus, WO Battle.net den Login-Token ablegt. Vergleicht Dateien UND die
-tatsaechlichen Werte im Windows-Anmeldeinformationsspeicher (via pywin32) vor
+Eintraege im Windows-Anmeldeinformationsspeicher (Laenge + Aenderungszeit, via pywin32) vor
 und nach einem Account-Wechsel.
 
 Ablauf (Battle.net jeweils VORHER schliessen):
@@ -12,7 +12,7 @@ Ablauf (Battle.net jeweils VORHER schliessen):
 Ergebnis (die diff-Ausgabe) bitte zurueckgeben.
 """
 from __future__ import annotations
-import hashlib, json, os, subprocess, sys
+import hashlib, json, os, sys
 from pathlib import Path
 
 APPDATA = os.environ.get("APPDATA", "")
@@ -57,26 +57,15 @@ def _fingerprint_root(root: Path) -> dict:
     return fp
 
 
-def _ensure_pywin32() -> bool:
-    try:
-        import win32cred  # noqa
-        return True
-    except ImportError:
-        print("pywin32 fehlt - installiere es (einmalig) ...")
-        subprocess.run([sys.executable, "-m", "pip", "install", "pywin32"], capture_output=True)
-        try:
-            import win32cred  # noqa
-            return True
-        except ImportError:
-            print("pywin32 konnte nicht installiert werden - Credential-Werte werden uebersprungen.")
-            return False
-
-
 def _credman_values() -> dict:
-    """TargetName -> 'len:sha1(blob)' fuer ALLE Credentials des Benutzers."""
-    if not _ensure_pywin32():
+    """TargetName -> 'laenge:zuletzt_geschrieben' fuer alle Credentials des Benutzers.
+    Bewusst KEIN Hash des Inhalts: ungesalzene Hashes kurzer Passwoerter lassen
+    sich offline knacken."""
+    try:
+        import win32cred
+    except ImportError:
+        print("pywin32 fehlt (pip install pywin32) - Credential-Eintraege werden uebersprungen.")
         return {}
-    import win32cred
     out = {}
     try:
         creds = win32cred.CredEnumerate(None, 0)
@@ -86,9 +75,7 @@ def _credman_values() -> dict:
     for c in creds or []:
         name = c.get("TargetName", "?")
         blob = c.get("CredentialBlob") or b""
-        if isinstance(blob, str):
-            blob = blob.encode("utf-16-le", "replace")
-        out[name] = f"{len(blob)}:{hashlib.sha1(blob).hexdigest()}"
+        out[name] = f"{len(blob)}:{c.get('LastWritten', '?')}"
     return out
 
 

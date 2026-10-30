@@ -28,7 +28,7 @@ from __future__ import annotations
 import argparse, getpass, re, subprocess, sys, time
 from typing import Callable
 
-from bnet_auto import SERVICE, LAUNCHER_CANDIDATES, load_config, save_config
+from bnet_auto import SERVICE, LAUNCHER_CANDIDATES, ConfigError, load_config, save_config
 from bnet_shell import process_ids
 
 # Namen der Elemente (Regex, Gross/Klein egal). Deutsch + Englisch als Rueckfall.
@@ -264,20 +264,54 @@ def _clipboard_set(text: str, private: bool = True) -> None:
         cb.CloseClipboard()
 
 
+def _bnet_has_focus() -> bool:
+    """True, wenn das Vordergrundfenster UND das fokussierte UIA-Element zu
+    Battle.net gehoeren - sonst landen Strg+A/Strg+V in einem fremden Fenster."""
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    pids = bnet_pids()
+    hwnd = user32.GetForegroundWindow()
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if not hwnd or pid.value not in pids:
+        return False
+    try:
+        return _uia().iuia.GetFocusedElement().CurrentProcessId in pids
+    except Exception:  # noqa
+        return False
+
+
+def _focus(w, el) -> None:
+    """Battle.net + Feld fokussieren; bricht ab, wenn das nicht gelingt."""
+    for _ in range(3):
+        try:
+            w.set_focus()
+        except Exception:  # noqa
+            pass
+        try:
+            el.set_focus()
+        except Exception:  # noqa
+            el.click_input()
+        time.sleep(0.1)
+        if _bnet_has_focus():
+            return
+    raise BnetError("Battle.net hat keinen Tastaturfokus - Eingabe abgebrochen (nichts eingefuegt).")
+
+
 def type_into(w, el, text: str) -> None:
     """Text per Zwischenablage einfuegen (layoutunabhaengig, auch Sonderzeichen).
     Der Text wird vom Zwischenablage-Verlauf ausgeschlossen, danach wird der
-    vorherige Inhalt wiederhergestellt."""
+    vorherige Inhalt wiederhergestellt. Eingefuegt wird nur, wenn Battle.net den
+    Fokus hat."""
     from pywinauto.keyboard import send_keys
     previous = _clipboard_text()
-    w.set_focus()
-    try:
-        el.set_focus()
-    except Exception:  # noqa
-        el.click_input()
+    _focus(w, el)
     try:
         _clipboard_set(text)
         time.sleep(0.15)
+        if not _bnet_has_focus():  # Fokus kann sich in der Zwischenzeit geaendert haben
+            raise BnetError("Fokus hat Battle.net verlassen - Eingabe abgebrochen (nichts eingefuegt).")
         send_keys("^a^v", pause=0.05)
         time.sleep(0.2)
     finally:
@@ -552,7 +586,7 @@ def main(argv=None) -> int:
             dump()
         elif args.cmd == "switch":
             switch(args.email, force=args.force)
-    except BnetError as e:
+    except (BnetError, ConfigError) as e:
         print(f"FEHLER: {e}")
         return 1
     return 0

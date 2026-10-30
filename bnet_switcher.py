@@ -53,11 +53,24 @@ def start_battlenet() -> None:
     print("WARN: Battle.net Launcher nicht gefunden - bitte manuell starten.")
 
 
-def ensure_closed() -> None:
-    if is_battlenet_running():
-        print("Beende Battle.net ...")
+def _running_processes() -> list[str]:
+    from bnet_shell import process_ids
+    return [n for n in PROCESS_NAMES if process_ids(n)]
+
+
+def ensure_closed(timeout: float = 15.0) -> None:
+    """Beendet ALLE Battle.net-Prozesse (auch Agent.exe) und wartet, bis sie weg
+    sind - sonst sind Dateien beim Kopieren/Loeschen noch gesperrt."""
+    if not _running_processes():
+        return
+    print("Beende Battle.net ...")
+    end = time.time() + timeout
+    while (left := _running_processes()) and time.time() < end:
         stop_battlenet()
-        time.sleep(2)
+        time.sleep(0.5)
+    if left:
+        raise RuntimeError(f"Battle.net-Prozesse laufen noch: {', '.join(left)}")
+    time.sleep(0.5)  # Dateihandles freigeben lassen
 
 
 def _load_cfg(config_path: Path) -> dict | None:
@@ -101,7 +114,10 @@ def set_first_account(email: str) -> None:
 
 
 def email_to_dirname(email: str) -> str:
-    return re.sub(r'[\\/:*?"<>|]', "_", email.strip().lower())
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", email.strip().lower()).rstrip(". ")
+    if not name or set(name) <= {"."}:
+        raise ValueError(f"Ungueltige E-Mail fuer einen Profilordner: {email!r}")
+    return name
 
 
 def _ignore(_dir: str, names: list[str]) -> set[str]:
@@ -127,7 +143,7 @@ def list_profiles() -> list[dict]:
         return []
     out = []
     for p in sorted(PROFILES_DIR.iterdir()):
-        if p.is_dir():
+        if p.is_dir() and not p.name.endswith((".tmp", ".old")):  # Reste abgebrochener Sicherungen
             m = _read_meta(p)
             out.append({"dir": p.name,
                         "email": m.get("email") or _email_from_config(p / "APPDATA" / "Battle.net.config"),
@@ -144,16 +160,54 @@ def find_profile(email: str) -> dict | None:
 
 
 def _snapshot(email: str) -> None:
+    """Erst vollstaendig in einen Temp-Ordner kopieren, dann tauschen - schlaegt
+    das Kopieren fehl, bleibt die bisherige Sicherung unangetastet."""
     PROFILES_DIR.mkdir(parents=True, exist_ok=True)
     dest = profile_path(email)
+    tmp, old = dest.with_name(dest.name + ".tmp"), dest.with_name(dest.name + ".old")
+    for leftover in (tmp, old):
+        if leftover.exists():
+            shutil.rmtree(leftover)
+    try:
+        tmp.mkdir(parents=True)
+        for sub, root in ROOTS:
+            if root.exists():
+                shutil.copytree(root, tmp / sub, ignore=_ignore)
+        meta = {"email": email, "saved_at": datetime.now().isoformat(timespec="seconds")}
+        (tmp / META_FILE).write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
     if dest.exists():
-        shutil.rmtree(dest)
-    dest.mkdir(parents=True)
-    for sub, root in ROOTS:
-        if root.exists():
-            shutil.copytree(root, dest / sub, ignore=_ignore)
-    meta = {"email": email, "saved_at": datetime.now().isoformat(timespec="seconds")}
-    (dest / META_FILE).write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        dest.rename(old)
+    tmp.rename(dest)
+    shutil.rmtree(old, ignore_errors=True)
+
+
+def _restore(src: Path) -> None:
+    """Beide Battle.net-Ordner aus dem Snapshot zurueckspielen. Die aktuellen
+    Ordner werden nur umbenannt und bei einem Fehler wiederhergestellt."""
+    swapped = []  # (root, backup)
+    try:
+        for sub, root in ROOTS:
+            snap = src / sub
+            if not snap.exists():
+                continue
+            backup = root.with_name(root.name + ".switcher-backup")
+            if backup.exists():
+                shutil.rmtree(backup)
+            if root.exists():
+                root.rename(backup)
+            swapped.append((root, backup))
+            shutil.copytree(snap, root)
+    except BaseException:
+        for root, backup in reversed(swapped):
+            shutil.rmtree(root, ignore_errors=True)
+            if backup.exists():
+                backup.rename(root)
+        raise
+    for _root, backup in swapped:
+        shutil.rmtree(backup, ignore_errors=True)
 
 
 def sync(update_known: bool = True, close_first: bool = False) -> tuple[list[str], list[str]]:
@@ -190,8 +244,13 @@ def watch(interval: int = WATCH_INTERVAL) -> int:
             emails = all_emails_from_config(CONFIG_FILE)
             key = (tuple(emails), mtime)
             if emails and key != last_key:
-                new, updated = sync(update_known=True)
                 stamp = datetime.now().strftime("%H:%M:%S")
+                try:
+                    new, updated = sync(update_known=True)
+                except (OSError, ValueError, shutil.Error) as e:  # z. B. Datei gerade gesperrt
+                    print(f"[{stamp}] Sichern fehlgeschlagen (neuer Versuch): {e}")
+                    time.sleep(interval)
+                    continue
                 for e in new:
                     print(f"[{stamp}] NEUER Account erfasst: {e}")
                 for e in updated:
@@ -220,14 +279,9 @@ def switch(email: str, restart: bool = True) -> None:
                              f"Vorhanden: {[p['email'] for p in list_profiles()]}")
         src = PROFILES_DIR / target["dir"]
         email = (target["email"] or email).lower()
+        ensure_closed()  # VOR dem Sichern: laufendes Battle.net sperrt seine Dateien
         sync(update_known=True)
-        ensure_closed()
-        for sub, root in ROOTS:
-            snap = src / sub
-            if snap.exists():
-                if root.exists():
-                    shutil.rmtree(root)
-                shutil.copytree(snap, root)
+        _restore(src)
         set_first_account(email)
     if restart:
         print(f"Starte Battle.net mit Account: {email}")
@@ -302,7 +356,7 @@ def main(argv: list[str] | None = None) -> int:
             switch(args.email); return 0
         if args.cmd == "delete":
             delete_profile(args.email); return 0
-    except (FileNotFoundError, ValueError) as e:
+    except (OSError, ValueError, RuntimeError, shutil.Error) as e:
         print(f"Fehler: {e}")
         return 1
     return 0

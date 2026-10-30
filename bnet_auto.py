@@ -47,17 +47,41 @@ DEFAULT_WAITS = {"launch": 8.0, "after_logout": 3.5, "after_continue": 3.0, "ste
 
 
 # --- Konfiguration (Klickpunkte + Accountliste) ---
+class ConfigError(RuntimeError):
+    pass
+
+
 def load_config() -> dict:
+    """Unlesbare Config -> ConfigError statt leerer Config: sonst wuerde der
+    naechste save_config() alle Accounts ueberschreiben."""
+    cfg = {"points": {}, "accounts": [], "waits": dict(DEFAULT_WAITS)}
     if CONFIG.exists():
         try:
-            return json.loads(CONFIG.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            pass
-    return {"points": {}, "accounts": [], "waits": dict(DEFAULT_WAITS)}
+            data = json.loads(CONFIG.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            raise ConfigError(f"{CONFIG.name} ist beschaedigt ({e}). Datei pruefen oder umbenennen.") from e
+        if not isinstance(data, dict) or not isinstance(data.get("accounts", []), list):
+            raise ConfigError(f"{CONFIG.name} hat ein unerwartetes Format. Datei pruefen oder umbenennen.")
+        cfg.update(data)
+    return cfg
 
 
 def save_config(cfg: dict) -> None:
-    CONFIG.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    """Atomar schreiben: erst Temp-Datei, dann ersetzen - ein Absturz mitten im
+    Schreiben hinterlaesst nie eine halbe Datei."""
+    tmp = CONFIG.with_name(CONFIG.name + ".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    for attempt in range(5):  # Virenscanner/Indexer koennen die Datei kurz sperren
+        try:
+            os.replace(tmp, CONFIG)
+            return
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.1)
 
 
 # --- Passwoerter (Windows Credential Manager via keyring) ---
@@ -132,18 +156,24 @@ def _click(pt) -> None:
 
 
 def _paste(text: str) -> None:
-    import pyautogui, pyperclip
-    pyperclip.copy(text)
-    time.sleep(0.15)
-    pyautogui.hotkey("ctrl", "a")
-    pyautogui.hotkey("ctrl", "v")
-    time.sleep(0.15)
+    """Einfuegen per Zwischenablage - als privat markiert (kein Win+V-Verlauf,
+    keine Cloud-Synchronisierung) und danach sofort wieder geleert."""
+    import pyautogui
+    from bnet_login import _clipboard_set
+    _clipboard_set(text)
+    try:
+        time.sleep(0.15)
+        pyautogui.hotkey("ctrl", "a")
+        pyautogui.hotkey("ctrl", "v")
+        time.sleep(0.15)
+    finally:
+        _clear_clipboard()
 
 
 def _clear_clipboard() -> None:
-    import pyperclip
+    from bnet_login import _clipboard_set
     try:
-        pyperclip.copy("")
+        _clipboard_set("")
     except Exception:  # noqa
         pass
 

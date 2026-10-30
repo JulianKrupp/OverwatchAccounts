@@ -17,7 +17,7 @@ import customtkinter as ctk  # noqa: E402
 import bnet_login as bnet  # noqa: E402
 import bnet_ranks as ranks  # noqa: E402
 import bnet_shell as shell  # noqa: E402
-from bnet_auto import load_config, save_config  # noqa: E402
+from bnet_auto import ConfigError, load_config, save_config  # noqa: E402
 
 ACCENT, ACCENT_HOVER = "#148EFF", "#0F74D1"
 OK, WARN, ERR, MUTED = "#3DD68C", "#F5B83D", "#FF5C5C", "#8A93A6"
@@ -453,7 +453,13 @@ def main(argv=None):
         shell.ensure_start_menu_shortcut()
     except Exception:  # noqa (nur Komfort - Oberflaeche trotzdem starten)
         pass
-    App(minimized="--minimized" in args).mainloop()
+    try:
+        app = App(minimized="--minimized" in args)
+    except ConfigError as e:
+        from tkinter import messagebox
+        messagebox.showerror(shell.APP_NAME, str(e))
+        return
+    app.mainloop()
 
 
 if __name__ == "__main__":

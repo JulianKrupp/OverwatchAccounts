@@ -493,6 +493,27 @@ def delete_account(email: str) -> None:
     save_config(cfg)
 
 
+def rename_account(old: str, new: str) -> None:
+    """E-Mail eines Accounts aendern: Passwort, Listenposition, BattleTag und
+    Raenge-Zuordnung wandern mit."""
+    import keyring
+    old, new = old.strip().lower(), new.strip().lower()
+    if old == new:
+        return
+    cfg = load_config()
+    if new in cfg["accounts"]:
+        raise BnetError(f"{new} ist bereits gespeichert.")
+    password = keyring.get_password(SERVICE, old)
+    if password:
+        keyring.set_password(SERVICE, new, password)  # erst neu anlegen, dann alt loeschen
+        keyring.delete_password(SERVICE, old)
+    cfg["accounts"] = [new if a == old else a for a in cfg["accounts"]]
+    for key in ("tags", "battletags"):
+        if old in cfg.get(key, {}):
+            cfg[key][new] = cfg[key].pop(old)
+    save_config(cfg)
+
+
 def dump() -> None:
     for _r, _e, ctype, name, aid, _p in _scan(CLICKABLE + ("Edit", "CheckBox")):
         print(f"{ctype:9} {name!r:60} id={aid!r}")

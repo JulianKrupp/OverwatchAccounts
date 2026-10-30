@@ -70,9 +70,9 @@ class AccountDialog(ctk.CTkToplevel):
         ctk.CTkLabel(self, text="E-Mail-Adresse", anchor="w").pack(fill="x")
         self.email = ctk.CTkEntry(self, width=300, placeholder_text="name@beispiel.de")
         self.email.pack(pady=(2, 10))
+        self.original_email = email
         if email:
             self.email.insert(0, email)
-            self.email.configure(state="disabled")
 
         self.had_pw = self.editing and bnet.has_password(email)
         ctk.CTkLabel(self, text="Passwort", anchor="w").pack(fill="x")
@@ -120,6 +120,9 @@ class AccountDialog(ctk.CTkToplevel):
         store = bool(self.store_pw.get())
         if "@" not in email:
             self.error.configure(text="Bitte eine gültige E-Mail-Adresse eingeben.")
+            return
+        if email != self.original_email and email in load_config()["accounts"]:
+            self.error.configure(text="Diese E-Mail-Adresse ist bereits gespeichert.")
             return
         if store and not pw and not self.had_pw:
             self.error.configure(text="Bitte ein Passwort eingeben oder „Passwort speichern“ abwählen.")
@@ -348,6 +351,8 @@ class App(ctk.CTk):
 
     def add_account(self, email: str = ""):
         def save(mail, pw, store, tag):
+            if email and mail != email:
+                bnet.rename_account(email, mail)  # Passwort/BattleTag wandern mit
             if not store:
                 bnet.save_account(mail, None)   # Passwort nicht (mehr) speichern
             elif pw:

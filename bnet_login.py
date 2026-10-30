@@ -16,16 +16,16 @@ Passwoerter liegen verschluesselt im Windows-Anmeldeinformationsspeicher (keyrin
 gemeinsam mit bnet_auto.py (gleicher Service-Name und gleiche Accountliste).
 
 Einrichtung:
-  pip install pywinauto keyring pyperclip
+  pip install pywinauto keyring pyperclip customtkinter
 Nutzung:
-  python bnet_login.py                 # GUI
+  python bnet_gui.py                   # Oberflaeche (oder BnetSwitcher.bat)
   python bnet_login.py add <email>     # Passwort abfragen + speichern
   python bnet_login.py switch <email>  # ausloggen + Ziel-Account einloggen
   python bnet_login.py status          # Zustand des Clients anzeigen
   python bnet_login.py dump            # alle bedienbaren Elemente auflisten (Diagnose)
 """
 from __future__ import annotations
-import argparse, getpass, re, subprocess, sys, threading, time
+import argparse, getpass, re, subprocess, sys, time
 from typing import Callable
 
 from bnet_auto import SERVICE, LAUNCHER_CANDIDATES, load_config, save_config
@@ -260,11 +260,11 @@ def type_into(w, el, text: str) -> None:
 
 # --- Zustand ----------------------------------------------------------------
 def state() -> str:
-    """'not_running' | 'starting' | 'home' | 'login'"""
+    """'not_running' | 'hidden' (nur im Tray) | 'starting' | 'home' | 'login'"""
     if not bnet_pids():
         return "not_running"
     if not _roots():
-        return "starting"
+        return "hidden"
     if _by_id("notification-pill") and account_menu():
         return "home"
     if _by_id("accountName") or _by_id("password") or edits() or find(NAMES["switch_account"]):
@@ -289,13 +289,14 @@ def wait_state(wanted: set[str], timeout: float) -> str:
 # --- Schritte ---------------------------------------------------------------
 def ensure_running(log: Log) -> str:
     s = state()
-    if s == "not_running":
+    if s in ("not_running", "hidden"):
+        # Der Launcher startet Battle.net bzw. holt ein Tray-Fenster in den Vordergrund.
         launcher = next((p for p in LAUNCHER_CANDIDATES if p.exists()), None)
         if not launcher:
             raise BnetError("Battle.net Launcher.exe nicht gefunden.")
-        log(f"Battle.net laeuft nicht - starte {launcher.name} ...")
+        log("Starte Battle.net ..." if s == "not_running" else "Hole Battle.net in den Vordergrund ...")
         subprocess.Popen([str(launcher)])
-    if s != "home" and s != "login":
+    if s not in ("home", "login"):
         log("Warte auf Battle.net-Fenster ...")
         s = wait_state({"home", "login"}, WAIT_LAUNCH)
         if s not in ("home", "login"):
@@ -395,7 +396,8 @@ def _login_once(email: str, password: str, log: Log) -> None:
     log(f"Eingeloggt als {current_account()}.")
 
 
-def switch(email: str, log: Log = print, force: bool = False) -> None:
+def switch(email: str, log: Log = print, force: bool = False) -> str | None:
+    """Wechselt zu `email`; liefert den BattleTag des neuen Accounts."""
     import keyring
     email = email.strip().lower()
     password = keyring.get_password(SERVICE, email)
@@ -407,6 +409,7 @@ def switch(email: str, log: Log = print, force: bool = False) -> None:
     if ensure_running(log) == "home":
         logout(log)
     login(email, password, log)
+    return current_account()
 
 
 # --- Accountverwaltung ------------------------------------------------------
@@ -436,84 +439,6 @@ def dump() -> None:
         print(f"{ctype:9} {name!r:60} id={aid!r}")
 
 
-# --- GUI --------------------------------------------------------------------
-def gui() -> None:
-    import tkinter as tk
-    from tkinter import messagebox, simpledialog, ttk
-
-    root = tk.Tk()
-    root.title("Battle.net Account-Wechsel")
-    root.minsize(380, 360)
-    frm = ttk.Frame(root, padding=10)
-    frm.pack(fill="both", expand=True)
-
-    ttk.Label(frm, text="Gespeicherte Accounts").pack(anchor="w")
-    lb = tk.Listbox(frm, height=8, activestyle="none")
-    lb.pack(fill="both", expand=True, pady=(2, 6))
-    status = tk.Text(frm, height=7, state="disabled", wrap="word")
-
-    def refresh():
-        lb.delete(0, "end")
-        for a in load_config()["accounts"]:
-            lb.insert("end", a)
-
-    def log(msg: str):
-        def put():
-            status.configure(state="normal")
-            status.insert("end", msg + "\n")
-            status.see("end")
-            status.configure(state="disabled")
-        root.after(0, put)
-
-    def selected() -> str | None:
-        sel = lb.curselection()
-        return lb.get(sel[0]) if sel else None
-
-    def add():
-        email = simpledialog.askstring("Account hinzufuegen", "E-Mail:", parent=root)
-        if not email:
-            return
-        pw = simpledialog.askstring("Account hinzufuegen", f"Passwort fuer {email}:", show="*", parent=root)
-        if pw:
-            save_account(email, pw)
-            refresh()
-
-    def remove():
-        email = selected()
-        if email and messagebox.askyesno("Entfernen", f"{email} und sein Passwort entfernen?"):
-            delete_account(email)
-            refresh()
-
-    def do_switch():
-        email = selected()
-        if not email:
-            messagebox.showinfo("Wechseln", "Bitte zuerst einen Account auswaehlen.")
-            return
-        btn_switch.configure(state="disabled")
-
-        def run():
-            try:
-                switch(email, log)
-            except Exception as e:  # noqa
-                log(f"FEHLER: {e}")
-            finally:
-                root.after(0, lambda: btn_switch.configure(state="normal"))
-        threading.Thread(target=run, daemon=True).start()
-
-    bar = ttk.Frame(frm)
-    bar.pack(fill="x")
-    btn_switch = ttk.Button(bar, text="Wechseln", command=do_switch)
-    btn_switch.pack(side="left")
-    ttk.Button(bar, text="Hinzufuegen", command=add).pack(side="left", padx=4)
-    ttk.Button(bar, text="Entfernen", command=remove).pack(side="left")
-    status.pack(fill="both", expand=True, pady=(8, 0))
-    lb.bind("<Double-Button-1>", lambda _e: do_switch())
-
-    refresh()
-    log(f"Battle.net: {state()}" + (f" ({current_account()})" if account_menu() else ""))
-    root.mainloop()
-
-
 def main(argv=None) -> int:
     if sys.stdout:  # unter pythonw.exe gibt es kein stdout
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -530,7 +455,8 @@ def main(argv=None) -> int:
     args = p.parse_args(argv)
     try:
         if args.cmd in (None, "gui"):
-            gui()
+            import bnet_gui
+            bnet_gui.main()
         elif args.cmd == "add":
             pw = getpass.getpass(f"Passwort fuer {args.email} (unsichtbar): ")
             if not pw:

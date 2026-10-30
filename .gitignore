@@ -1,0 +1,10 @@
+# Private Account-Daten und gesicherte Battle.net-Sitzungen
+bnet_auto_config.json
+bnet_profiles/
+bnet_diag_marks/
+bnet_uia_dump.txt
+
+# Python / IDE
+.venv/
+__pycache__/
+.idea/

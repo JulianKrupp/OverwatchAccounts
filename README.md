@@ -12,7 +12,7 @@ Overwatch-Ränge der Accounts an (über die OverFast API).
 
 ## Einrichtung (einmalig)
 
-1. Repo herunterladen: `git clone https://github.com/D00mf1st/OverwatchAccounts.git`
+1. Repo herunterladen: `git clone https://github.com/JulianKrupp/OverwatchAccounts.git`
    oder auf GitHub **Code → Download ZIP** und entpacken.
 2. Im Ordner **`setup.bat`** doppelklicken. Legt eine eigene Python-Umgebung (`.venv`)
    an und installiert die Pakete aus `requirements.txt`.
